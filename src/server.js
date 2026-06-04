@@ -1,0 +1,217 @@
+/**
+ * Dental Lab License Server
+ * Deploy on Railway.app — 1 click from GitHub
+ *
+ * Endpoints:
+ *   POST /webhook/square          → Recibe pagos de Square
+ *   POST /api/register            → Registra nuevo email (inicio de prueba)
+ *   GET  /api/check?email=xxx     → Verifica estado de licencia
+ *   GET  /admin/customers         → Lista clientes (protegido con API key)
+ */
+
+require('dotenv').config()
+const express  = require('express')
+const cors     = require('cors')
+const crypto   = require('crypto')
+const {
+  getLicenseStatus,
+  activateSubscription,
+  getOrCreateCustomer,
+  recordSession,
+  getAllCustomers,
+  getPaymentHistory,
+} = require('./db')
+const { sendActivationEmail, sendWelcomeEmail } = require('./email')
+
+const app  = express()
+const PORT = process.env.PORT || 3000
+
+// ── Middleware ────────────────────────────────────────────────────────────────
+app.use(cors())
+
+// Square webhooks need raw body for signature verification
+app.use('/webhook', express.raw({ type: 'application/json' }))
+app.use(express.json())
+
+// ── Health check ──────────────────────────────────────────────────────────────
+app.get('/', (_req, res) => {
+  res.json({
+    service: 'Dental Lab License Server',
+    by: 'SonniTech Solutions LLC',
+    status: 'running',
+    time: new Date().toISOString(),
+  })
+})
+
+// ── Square Webhook ────────────────────────────────────────────────────────────
+app.post('/webhook/square', async (req, res) => {
+  try {
+    // Verify Square webhook signature
+    const sigKey   = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY
+    const sig      = req.headers['x-square-hmacsha256-signature']
+    const bodyStr  = req.body.toString()
+
+    if (sigKey && sig) {
+      const expected = crypto
+        .createHmac('sha256', sigKey)
+        .update(bodyStr)
+        .digest('base64')
+      if (expected !== sig) {
+        console.warn('[Webhook] Invalid signature')
+        return res.status(401).json({ error: 'Invalid signature' })
+      }
+    }
+
+    const event = JSON.parse(bodyStr)
+    console.log(`[Webhook] Event: ${event.type}`)
+
+    // ── payment.completed ────────────────────────────────────────────────────
+    if (event.type === 'payment.completed') {
+      const payment = event.data?.object?.payment
+      if (!payment) return res.sendStatus(200)
+
+      const amountCents = payment.amount_money?.amount || 0
+      const paymentId   = payment.id
+      const email       = extractEmailFromPayment(payment)
+
+      if (!email) {
+        console.warn('[Webhook] No email in payment:', paymentId)
+        return res.sendStatus(200)
+      }
+
+      console.log(`[Webhook] Payment from ${email} — $${amountCents/100} — ${paymentId}`)
+
+      const result = activateSubscription(email, paymentId, amountCents)
+      sendActivationEmail(email, result.expires_at).catch(console.error)
+
+      // Notify admin
+      if (process.env.NOTIFY_EMAIL) {
+        const { sendActivationEmail: notify } = require('./email')
+        notify(process.env.NOTIFY_EMAIL,
+          `Nuevo pago de ${email} — $${amountCents/100}. Expira: ${result.expires_at}`
+        ).catch(() => {})
+      }
+    }
+
+    // ── subscription.updated / invoice.payment_made ──────────────────────────
+    if (event.type === 'invoice.payment_made' || event.type === 'subscription.updated') {
+      const invoice  = event.data?.object?.invoice
+      const sub      = event.data?.object?.subscription
+      const amountCents = invoice?.payment_requests?.[0]?.computed_amount_money?.amount || 1499
+      const paymentId   = invoice?.id || sub?.id || `sub_${Date.now()}`
+      const email       = invoice?.primary_recipient?.email_address
+                       || sub?.buyer_email_address
+
+      if (email) {
+        console.log(`[Webhook] Subscription payment from ${email}`)
+        const result = activateSubscription(email, paymentId, amountCents)
+        sendActivationEmail(email, result.expires_at).catch(console.error)
+      }
+    }
+
+    res.sendStatus(200)
+  } catch (err) {
+    console.error('[Webhook] Error:', err)
+    res.sendStatus(200) // Always 200 to avoid Square retries on our logic errors
+  }
+})
+
+// ── Register / Start Trial ────────────────────────────────────────────────────
+app.post('/api/register', async (req, res) => {
+  const { email, machine_id } = req.body
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'Email inválido' })
+  }
+
+  try {
+    const customer = getOrCreateCustomer(email.toLowerCase().trim())
+    const status   = getLicenseStatus(email)
+
+    if (machine_id) recordSession(email, machine_id)
+
+    // Send welcome email only on first registration
+    if (customer.status === 'trial') {
+      const isNew = !customer.name // crude "is new" check
+      if (isNew) sendWelcomeEmail(email).catch(console.error)
+    }
+
+    res.json({
+      success: true,
+      email,
+      ...status,
+    })
+  } catch (err) {
+    console.error('[Register]', err)
+    res.status(500).json({ error: 'Error interno' })
+  }
+})
+
+// ── Check License Status ──────────────────────────────────────────────────────
+app.get('/api/check', (req, res) => {
+  const email      = req.query.email?.toString().toLowerCase().trim()
+  const machine_id = req.query.machine_id?.toString()
+
+  if (!email) return res.status(400).json({ error: 'Email requerido' })
+
+  try {
+    const status = getLicenseStatus(email)
+    if (machine_id) recordSession(email, machine_id)
+
+    res.json({ email, ...status })
+  } catch (err) {
+    console.error('[Check]', err)
+    res.status(500).json({ error: 'Error interno' })
+  }
+})
+
+// ── Admin Panel ───────────────────────────────────────────────────────────────
+app.get('/admin/customers', (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key
+  if (key !== process.env.ADMIN_KEY) {
+    return res.status(403).json({ error: 'Unauthorized' })
+  }
+  const customers = getAllCustomers()
+  res.json({ total: customers.length, customers })
+})
+
+app.get('/admin/payments/:email', (req, res) => {
+  const key = req.headers['x-admin-key'] || req.query.key
+  if (key !== process.env.ADMIN_KEY) {
+    return res.status(403).json({ error: 'Unauthorized' })
+  }
+  const payments = getPaymentHistory(req.params.email)
+  res.json({ email: req.params.email, payments })
+})
+
+// ── Manual activate (for cases Square webhook misses) ────────────────────────
+app.post('/admin/activate', (req, res) => {
+  const key = req.headers['x-admin-key'] || req.body.key
+  if (key !== process.env.ADMIN_KEY) {
+    return res.status(403).json({ error: 'Unauthorized' })
+  }
+  const { email, months = 1 } = req.body
+  if (!email) return res.status(400).json({ error: 'Email requerido' })
+
+  const fakePaymentId = `manual_${Date.now()}`
+  const result = activateSubscription(email, fakePaymentId, 1499 * months)
+  sendActivationEmail(email, result.expires_at).catch(console.error)
+  res.json({ success: true, ...result })
+})
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function extractEmailFromPayment(payment) {
+  // Square stores buyer email in different places depending on payment type
+  return payment.buyer_email_address
+    || payment.receipt_email
+    || payment.shipping_address?.first_name  // fallback attempts
+    || null
+}
+
+// ── Start ─────────────────────────────────────────────────────────────────────
+app.listen(PORT, () => {
+  console.log(`\n🦷 Dental Lab License Server`)
+  console.log(`   by SonniTech Solutions LLC`)
+  console.log(`   Running on port ${PORT}`)
+  console.log(`   ENV: ${process.env.NODE_ENV || 'development'}\n`)
+})
