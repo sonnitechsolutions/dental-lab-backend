@@ -1,88 +1,73 @@
 /**
- * Database layer — SQLite
- * Stores: customers, subscriptions, payments
+ * Database layer — Pure JSON (no native dependencies, works on any Node version)
+ * Data persists in /data/db.json
+ * Railway: configure a Volume mount at /app/data for persistence between deploys
  */
-const Database = require('better-sqlite3')
-const path     = require('path')
-const fs       = require('fs')
+const fs   = require('fs')
+const path = require('path')
 
 const DATA_DIR = path.join(__dirname, '..', 'data')
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
-
-const db = new Database(path.join(DATA_DIR, 'licenses.db'))
-
-db.exec(`
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-
--- Clientes registrados
-CREATE TABLE IF NOT EXISTS customers (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  email         TEXT    UNIQUE NOT NULL COLLATE NOCASE,
-  name          TEXT,
-  square_customer_id TEXT,
-  trial_started DATETIME DEFAULT CURRENT_TIMESTAMP,
-  status        TEXT    NOT NULL DEFAULT 'trial',
-  -- trial | active | cancelled | expired
-  expires_at    DATETIME,
-  created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
--- Historial de pagos recibidos
-CREATE TABLE IF NOT EXISTS payments (
-  id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  square_payment_id TEXT UNIQUE,
-  customer_email  TEXT NOT NULL,
-  amount_cents    INTEGER,
-  currency        TEXT DEFAULT 'USD',
-  status          TEXT,
-  period_start    DATE,
-  period_end      DATE,
-  received_at     DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
--- Sesiones activas (máquinas con licencia abierta)
-CREATE TABLE IF NOT EXISTS sessions (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  email       TEXT NOT NULL,
-  machine_id  TEXT NOT NULL,
-  last_seen   DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(email, machine_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_customers_email ON customers(email);
-CREATE INDEX IF NOT EXISTS idx_payments_email  ON payments(customer_email);
-`)
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
+const DB_FILE  = path.join(DATA_DIR, 'db.json')
 
 const TRIAL_DAYS = 15
 
+// ── Core read/write ───────────────────────────────────────────────────────────
+
+function readDB() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
+  if (!fs.existsSync(DB_FILE)) {
+    writeDB({ customers: [], payments: [], sessions: [] })
+  }
+  try {
+    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'))
+  } catch {
+    return { customers: [], payments: [], sessions: [] }
+  }
+}
+
+function writeDB(data) {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true })
+  fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2))
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
 function getOrCreateCustomer(email) {
-  let c = db.prepare(`SELECT * FROM customers WHERE email = ?`).get(email)
+  const db  = readDB()
+  let c = db.customers.find(x => x.email.toLowerCase() === email.toLowerCase())
   if (!c) {
-    db.prepare(`INSERT INTO customers (email, status) VALUES (?, 'trial')`).run(email)
-    c = db.prepare(`SELECT * FROM customers WHERE email = ?`).get(email)
+    c = {
+      id:            Date.now(),
+      email:         email.toLowerCase(),
+      status:        'trial',
+      trial_started: new Date().toISOString(),
+      expires_at:    null,
+      created_at:    new Date().toISOString(),
+      updated_at:    new Date().toISOString(),
+    }
+    db.customers.push(c)
+    writeDB(db)
   }
   return c
 }
 
 function getLicenseStatus(email) {
-  const c = getOrCreateCustomer(email)
+  const c   = getOrCreateCustomer(email)
   const now = new Date()
 
+  // Active subscription
   if (c.status === 'active' && c.expires_at) {
-    const exp = new Date(c.expires_at)
+    const exp      = new Date(c.expires_at)
+    const daysLeft = Math.ceil((exp - now) / 86400000)
     if (exp > now) {
-      const daysLeft = Math.ceil((exp - now) / 86400000)
-      return { status: 'active', expires_at: c.expires_at, days_remaining: daysLeft }
+      return { status: 'active', expires_at: c.expires_at, days_remaining: Math.max(0, daysLeft) }
     }
     // Expired — downgrade
-    db.prepare(`UPDATE customers SET status='expired', updated_at=CURRENT_TIMESTAMP WHERE email=?`).run(email)
+    _updateCustomer(email, { status: 'expired' })
     return { status: 'expired', days_remaining: 0 }
   }
 
+  // Trial period
   if (c.status === 'trial') {
     const trialStart = new Date(c.trial_started)
     const trialEnd   = new Date(trialStart)
@@ -91,64 +76,84 @@ function getLicenseStatus(email) {
       const daysLeft = Math.max(0, Math.ceil((trialEnd - now) / 86400000))
       return { status: 'trial', days_remaining: daysLeft, trial_ends: trialEnd.toISOString() }
     }
-    // Trial expired
-    db.prepare(`UPDATE customers SET status='expired', updated_at=CURRENT_TIMESTAMP WHERE email=?`).run(email)
+    _updateCustomer(email, { status: 'expired' })
     return { status: 'expired', days_remaining: 0 }
   }
 
-  return { status: c.status, days_remaining: 0 }
+  return { status: c.status || 'expired', days_remaining: 0 }
+}
+
+function _updateCustomer(email, fields) {
+  const db = readDB()
+  const idx = db.customers.findIndex(x => x.email.toLowerCase() === email.toLowerCase())
+  if (idx >= 0) {
+    db.customers[idx] = { ...db.customers[idx], ...fields, updated_at: new Date().toISOString() }
+    writeDB(db)
+    return db.customers[idx]
+  }
+  return null
 }
 
 function activateSubscription(email, squarePaymentId, amountCents) {
-  const c = getOrCreateCustomer(email)
+  const db  = readDB()
   const now = new Date()
 
-  // Calculate new expiry: extend from current expiry if still active, else from now
-  let baseDate = now
+  // Check for duplicate payment (idempotency)
+  if (squarePaymentId && db.payments.find(p => p.square_payment_id === squarePaymentId)) {
+    console.log(`[DB] Duplicate payment ignored: ${squarePaymentId}`)
+    const c = db.customers.find(x => x.email.toLowerCase() === email.toLowerCase())
+    return { email, expires_at: c?.expires_at, extended: false }
+  }
+
+  // Calculate new expiry
+  const c       = getOrCreateCustomer(email)
+  let baseDate  = now
   if (c.expires_at) {
-    const currentExpiry = new Date(c.expires_at)
-    if (currentExpiry > now) baseDate = currentExpiry
+    const cur = new Date(c.expires_at)
+    if (cur > now) baseDate = cur
   }
   const newExpiry = new Date(baseDate)
-  newExpiry.setDate(newExpiry.getDate() + 31) // 31 days (a bit generous)
+  newExpiry.setDate(newExpiry.getDate() + 31)
 
   // Update customer
-  db.prepare(`
-    UPDATE customers SET
-      status = 'active',
-      expires_at = ?,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE email = ?
-  `).run(newExpiry.toISOString(), email)
+  _updateCustomer(email, { status: 'active', expires_at: newExpiry.toISOString() })
 
-  // Record payment (idempotent — IGNORE if duplicate)
-  db.prepare(`
-    INSERT OR IGNORE INTO payments (square_payment_id, customer_email, amount_cents, status, period_end)
-    VALUES (?, ?, ?, 'completed', ?)
-  `).run(squarePaymentId, email, amountCents, newExpiry.toISOString().split('T')[0])
+  // Record payment
+  const dbFresh = readDB()
+  dbFresh.payments.push({
+    id:               Date.now(),
+    square_payment_id: squarePaymentId,
+    customer_email:   email.toLowerCase(),
+    amount_cents:     amountCents,
+    status:           'completed',
+    period_end:       newExpiry.toISOString().split('T')[0],
+    received_at:      now.toISOString(),
+  })
+  writeDB(dbFresh)
 
+  console.log(`[DB] Activated ${email} → expires ${newExpiry.toISOString().split('T')[0]}`)
   return { email, expires_at: newExpiry.toISOString(), extended: true }
 }
 
 function recordSession(email, machineId) {
-  db.prepare(`
-    INSERT INTO sessions (email, machine_id, last_seen)
-    VALUES (?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(email, machine_id) DO UPDATE SET last_seen = CURRENT_TIMESTAMP
-  `).run(email, machineId)
+  const db  = readDB()
+  const idx = db.sessions.findIndex(s => s.email === email && s.machine_id === machineId)
+  if (idx >= 0) {
+    db.sessions[idx].last_seen = new Date().toISOString()
+  } else {
+    db.sessions.push({ email, machine_id: machineId, last_seen: new Date().toISOString() })
+  }
+  writeDB(db)
 }
 
 function getAllCustomers() {
-  return db.prepare(`
-    SELECT email, name, status, expires_at, trial_started, created_at
-    FROM customers ORDER BY created_at DESC
-  `).all()
+  return readDB().customers.sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
 }
 
 function getPaymentHistory(email) {
-  return db.prepare(`
-    SELECT * FROM payments WHERE customer_email = ? ORDER BY received_at DESC
-  `).all(email)
+  return readDB().payments
+    .filter(p => p.customer_email === email.toLowerCase())
+    .sort((a, b) => new Date(b.received_at) - new Date(a.received_at))
 }
 
 module.exports = {
@@ -158,5 +163,4 @@ module.exports = {
   recordSession,
   getAllCustomers,
   getPaymentHistory,
-  db,
 }
