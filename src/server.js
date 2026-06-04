@@ -65,45 +65,47 @@ app.post('/webhook/square', async (req, res) => {
     const event = JSON.parse(bodyStr)
     console.log(`[Webhook] Event: ${event.type}`)
 
-    // ── payment.completed ────────────────────────────────────────────────────
-    if (event.type === 'payment.completed') {
+    // ── payment.updated (status === COMPLETED) ───────────────────────────────
+    if (event.type === 'payment.updated' || event.type === 'payment.created') {
       const payment = event.data?.object?.payment
       if (!payment) return res.sendStatus(200)
+
+      // Only process completed payments
+      if (payment.status !== 'COMPLETED') {
+        console.log(`[Webhook] Payment ${payment.id} status: ${payment.status} — skipped`)
+        return res.sendStatus(200)
+      }
 
       const amountCents = payment.amount_money?.amount || 0
       const paymentId   = payment.id
       const email       = extractEmailFromPayment(payment)
 
       if (!email) {
-        console.warn('[Webhook] No email in payment:', paymentId)
+        console.warn('[Webhook] No email in payment:', paymentId, JSON.stringify(payment).slice(0,200))
         return res.sendStatus(200)
       }
 
-      console.log(`[Webhook] Payment from ${email} — $${amountCents/100} — ${paymentId}`)
+      console.log(`[Webhook] Payment COMPLETED from ${email} — $${amountCents/100} — ${paymentId}`)
 
       const result = activateSubscription(email, paymentId, amountCents)
       sendActivationEmail(email, result.expires_at).catch(console.error)
 
-      // Notify admin
       if (process.env.NOTIFY_EMAIL) {
-        const { sendActivationEmail: notify } = require('./email')
-        notify(process.env.NOTIFY_EMAIL,
-          `Nuevo pago de ${email} — $${amountCents/100}. Expira: ${result.expires_at}`
+        sendActivationEmail(process.env.NOTIFY_EMAIL,
+          result.expires_at
         ).catch(() => {})
       }
     }
 
-    // ── subscription.updated / invoice.payment_made ──────────────────────────
-    if (event.type === 'invoice.payment_made' || event.type === 'subscription.updated') {
-      const invoice  = event.data?.object?.invoice
-      const sub      = event.data?.object?.subscription
+    // ── invoice.payment_made ─────────────────────────────────────────────────
+    if (event.type === 'invoice.payment_made') {
+      const invoice     = event.data?.object?.invoice
       const amountCents = invoice?.payment_requests?.[0]?.computed_amount_money?.amount || 1499
-      const paymentId   = invoice?.id || sub?.id || `sub_${Date.now()}`
+      const paymentId   = invoice?.id || `inv_${Date.now()}`
       const email       = invoice?.primary_recipient?.email_address
-                       || sub?.buyer_email_address
 
       if (email) {
-        console.log(`[Webhook] Subscription payment from ${email}`)
+        console.log(`[Webhook] Invoice payment from ${email}`)
         const result = activateSubscription(email, paymentId, amountCents)
         sendActivationEmail(email, result.expires_at).catch(console.error)
       }
