@@ -51,7 +51,15 @@ function getOrCreateCustomer(email) {
   return c
 }
 
+// ── Eternal free accounts (developer / owner) ────────────────────────────────
+const ETERNAL_EMAILS = ['hagensonniveloz@gmail.com']
+
 function getLicenseStatus(email) {
+  // Developer/owner account — always active, never expires
+  if (ETERNAL_EMAILS.includes(email.toLowerCase().trim())) {
+    return { status: 'active', days_remaining: 36500, expires_at: '2099-12-31', eternal: true }
+  }
+
   const c   = getOrCreateCustomer(email)
   const now = new Date()
 
