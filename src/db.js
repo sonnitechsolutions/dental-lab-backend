@@ -52,7 +52,7 @@ function getOrCreateCustomer(email) {
 }
 
 // ── Eternal free accounts (developer / owner) ────────────────────────────────
-const ETERNAL_EMAILS = ['hagensonniveloz@gmail.com', 'innerfacedentallab@gmail.com', 'innerfacedental@gmail.com']
+const ETERNAL_EMAILS = ['hagensonniveloz@gmail.com', 'innerfacedental@gmail.com']
 
 function getLicenseStatus(email) {
   // Developer/owner account — always active, never expires
