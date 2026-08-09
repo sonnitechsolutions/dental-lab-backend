@@ -46,20 +46,13 @@ app.get('/', (_req, res) => {
 // ── Square Webhook ────────────────────────────────────────────────────────────
 app.post('/webhook/square', async (req, res) => {
   try {
-    // Verify Square webhook signature
-    const sigKey   = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY
-    const sig      = req.headers['x-square-hmacsha256-signature']
-    const bodyStr  = req.body.toString()
+    const bodyStr = req.body.toString()
 
-    if (sigKey && sig) {
-      const expected = crypto
-        .createHmac('sha256', sigKey)
-        .update(bodyStr)
-        .digest('base64')
-      if (expected !== sig) {
-        console.warn('[Webhook] Invalid signature')
-        return res.status(401).json({ error: 'Invalid signature' })
-      }
+    // Verify Square webhook signature — MANDATORY (fail closed).
+    // Without this, anyone could POST a fake "payment completed" and activate a
+    // license for free. Square signs HMAC-SHA256 over (notificationUrl + rawBody).
+    if (!verifySquareSignature(req, bodyStr)) {
+      return res.status(401).json({ error: 'Invalid signature' })
     }
 
     const event = JSON.parse(bodyStr)
@@ -167,30 +160,18 @@ app.get('/api/check', (req, res) => {
 })
 
 // ── Admin Panel ───────────────────────────────────────────────────────────────
-app.get('/admin/customers', (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key
-  if (key !== process.env.ADMIN_KEY) {
-    return res.status(403).json({ error: 'Unauthorized' })
-  }
+app.get('/admin/customers', requireAdmin, (_req, res) => {
   const customers = getAllCustomers()
   res.json({ total: customers.length, customers })
 })
 
-app.get('/admin/payments/:email', (req, res) => {
-  const key = req.headers['x-admin-key'] || req.query.key
-  if (key !== process.env.ADMIN_KEY) {
-    return res.status(403).json({ error: 'Unauthorized' })
-  }
+app.get('/admin/payments/:email', requireAdmin, (req, res) => {
   const payments = getPaymentHistory(req.params.email)
   res.json({ email: req.params.email, payments })
 })
 
 // ── Manual activate (for cases Square webhook misses) ────────────────────────
-app.post('/admin/activate', (req, res) => {
-  const key = req.headers['x-admin-key'] || req.body.key
-  if (key !== process.env.ADMIN_KEY) {
-    return res.status(403).json({ error: 'Unauthorized' })
-  }
+app.post('/admin/activate', requireAdmin, (req, res) => {
   const { email, months = 1 } = req.body
   if (!email) return res.status(400).json({ error: 'Email requerido' })
 
@@ -202,11 +183,58 @@ app.post('/admin/activate', (req, res) => {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+// Constant-time string comparison (avoids timing attacks and length-mismatch throws).
+function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false
+  const bufA = Buffer.from(a)
+  const bufB = Buffer.from(b)
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
+// Verify Square's webhook HMAC. Fails closed: no signing key configured, no header,
+// or a mismatch → rejected. Square signs (notificationUrl + rawBody).
+function verifySquareSignature(req, bodyStr) {
+  const sigKey = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY
+  const sig    = req.headers['x-square-hmacsha256-signature']
+  if (!sigKey) {
+    console.error('[Webhook] SQUARE_WEBHOOK_SIGNATURE_KEY not set — rejecting (fail closed)')
+    return false
+  }
+  if (!sig) {
+    console.warn('[Webhook] Missing signature header — rejected')
+    return false
+  }
+  // The notification URL must match exactly what is registered in Square.
+  // Prefer an explicit env var; otherwise reconstruct from the (proxied) request.
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim()
+  const notificationUrl = process.env.SQUARE_WEBHOOK_URL
+    || `${proto}://${req.get('host')}${req.originalUrl}`
+  const expected = crypto
+    .createHmac('sha256', sigKey)
+    .update(notificationUrl + bodyStr)
+    .digest('base64')
+  if (!safeEqual(expected, sig)) {
+    console.warn('[Webhook] Invalid signature')
+    return false
+  }
+  return true
+}
+
+// Admin auth middleware (header or body key, constant-time compare). No query-string
+// key: it would leak into proxy/access logs and browser history.
+function requireAdmin(req, res, next) {
+  const key = req.headers['x-admin-key'] || req.body?.key
+  if (!process.env.ADMIN_KEY || !safeEqual(String(key || ''), process.env.ADMIN_KEY)) {
+    return res.status(403).json({ error: 'Unauthorized' })
+  }
+  next()
+}
+
 function extractEmailFromPayment(payment) {
-  // Square stores buyer email in different places depending on payment type
+  // Square stores buyer email in different places depending on payment type.
   return payment.buyer_email_address
     || payment.receipt_email
-    || payment.shipping_address?.first_name  // fallback attempts
     || null
 }
 
