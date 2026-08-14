@@ -26,6 +26,15 @@ const { sendActivationEmail, sendWelcomeEmail } = require('./email')
 const app  = express()
 const PORT = process.env.PORT || 3000
 
+// Membership pricing — served to the desktop so it can show the price and the
+// subscribe link WITHOUT a rebuild. Change these via Railway env vars anytime.
+const PRICING = {
+  price:         Number(process.env.MEMBERSHIP_PRICE || 149),
+  currency:      process.env.MEMBERSHIP_CURRENCY || 'USD',
+  period:        process.env.MEMBERSHIP_PERIOD || 'month',
+  subscribe_url: process.env.SUBSCRIBE_URL || 'https://square.link/u/8LLEHTEK',
+}
+
 // ── Middleware ────────────────────────────────────────────────────────────────
 app.use(cors())
 
@@ -134,6 +143,7 @@ app.post('/api/register', async (req, res) => {
       success: true,
       email,
       ...status,
+      pricing: PRICING,
     })
   } catch (err) {
     console.error('[Register]', err)
@@ -152,7 +162,7 @@ app.get('/api/check', (req, res) => {
     const status = getLicenseStatus(email)
     if (machine_id) recordSession(email, machine_id)
 
-    res.json({ email, ...status })
+    res.json({ email, ...status, pricing: PRICING })
   } catch (err) {
     console.error('[Check]', err)
     res.status(500).json({ error: 'Error interno' })
