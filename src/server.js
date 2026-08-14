@@ -29,7 +29,7 @@ const PORT = process.env.PORT || 3000
 // Membership pricing — served to the desktop so it can show the price and the
 // subscribe link WITHOUT a rebuild. Change these via Railway env vars anytime.
 const PRICING = {
-  price:         Number(process.env.MEMBERSHIP_PRICE || 149),
+  price:         Number(process.env.MEMBERSHIP_PRICE || 149.99),
   currency:      process.env.MEMBERSHIP_CURRENCY || 'USD',
   period:        process.env.MEMBERSHIP_PERIOD || 'month',
   subscribe_url: process.env.SUBSCRIBE_URL || 'https://square.link/u/8LLEHTEK',
